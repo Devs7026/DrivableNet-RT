@@ -1,0 +1,68 @@
+# ============================================================
+#  MAHE Mobility Challenge – .gitignore
+# ============================================================
+
+# ── Python ──────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+.Python
+
+# ── Virtual environments ─────────────────────────────────────
+venv/
+env/
+.env/
+.venv/
+ENV/
+
+# ── Model checkpoints (large binaries) ──────────────────────
+# Keep the folder structure but ignore .pth files
+project/checkpoints/*.pth
+project/checkpoints/*.pt
+project/checkpoints/*.ckpt
+
+# ── Generated outputs (inference / eval images) ──────────────
+project/outputs/
+
+# ── nuScenes dataset (large – not committed to git) ─────────
+samples/
+sweeps/
+maps/
+v1.0-mini/
+*.txt.bak
+
+# ── Compressed archives ──────────────────────────────────────
+*.zip
+*.tar.gz
+*.tar
+*.gz
+
+# ── Jupyter Notebooks checkpoints ───────────────────────────
+.ipynb_checkpoints/
+*.ipynb
+
+# ── IDE / Editor ─────────────────────────────────────────────
+.vscode/
+.idea/
+*.code-workspace
+*.suo
+*.user
+
+# ── OS junk ──────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── Logs & temp files ────────────────────────────────────────
+*.log
+*.tmp
+*.bak
+*.swp
+
+# ── Distribution / packaging ─────────────────────────────────
+dist/
+build/
+*.egg-info/
+.eggs/

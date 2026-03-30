@@ -1,0 +1,10 @@
+torch>=1.13.0
+torchvision>=0.13.0
+numpy>=1.21.0
+Pillow>=9.0.0
+matplotlib>=3.5.0
+
+# Optional: install for precise nuScenes map-based masks
+# nuscenes-devkit>=1.1.10
+# pyquaternion>=0.9.9
+# opencv-python>=4.5.0

@@ -1,8 +1,9 @@
-torch>=1.13.0
-torchvision>=0.13.0
+torch>=2.0.0
+torchvision>=0.15.0
 numpy>=1.21.0
 Pillow>=9.0.0
 matplotlib>=3.5.0
+tqdm>=4.64.0            # progress bars (useful in Kaggle notebooks)
 
 # Optional: install for precise nuScenes map-based masks
 # nuscenes-devkit>=1.1.10

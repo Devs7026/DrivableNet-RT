@@ -1,15 +1,22 @@
 """
-train.py – CPU-optimized training loop for drivable space segmentation.
+train.py – GPU-optimized training loop for drivable space segmentation.
+
+v2.0 Improvements over v1 (CPU-only):
+  • Automatic GPU detection  (cuda if available, else cpu)
+  • Larger default batch size (16) and epoch count (40)
+  • ReduceLROnPlateau scheduler (adapts to val mIoU plateau)
+  • Gradient clipping (max_norm=1.0) – prevents loss spikes
+  • save_sample_predictions() every SAVE_EVERY epochs
+  • DeeperUNet model (base_ch=32, ~3.5M params)
+  • GPU memory stats printed each epoch (CUDA only)
+  • Training curves auto-saved at end
 
 How to run:
-    python train.py
+    # Local (CPU)
+    python train.py --dataroot ../ --epochs 25 --batch_size 4 --workers 0
 
-Key settings (edit at the top of main()):
-    DATAROOT      – path to nuScenes dataset root
-    EPOCHS        – number of training epochs (20–30)
-    BATCH_SIZE    – images per batch (2–4 for CPU)
-    LR            – Adam learning rate
-    CHECKPOINT    – where to save the best model
+    # Kaggle GPU (recommended)
+    python train.py --dataroot /kaggle/input/nuscenes-mini/ --epochs 40 --batch_size 16 --workers 2
 """
 
 import os
@@ -21,35 +28,57 @@ import pathlib
 import torch
 import torch.nn as nn
 from torch.optim import Adam
-from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.optim.lr_scheduler import ReduceLROnPlateau
 
-# ── Local imports ──────────────────────────────────────────────
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 
 from dataset import get_dataloaders
-from models.unet import SmallUNet, count_parameters
-from utils import CombinedLoss, compute_miou, compute_pixel_accuracy, save_checkpoint
+from models.unet import DeeperUNet, count_parameters
+from utils import (
+    CombinedLoss,
+    compute_miou,
+    compute_pixel_accuracy,
+    save_checkpoint,
+    save_sample_predictions,
+)
 
 
 # ─────────────────────────────────────────────
 #  CONFIGURATION
 # ─────────────────────────────────────────────
 
+SAVE_EVERY = 5   # save sample prediction visualisations every N epochs
+
+
 def get_args():
-    p = argparse.ArgumentParser(description="Train SmallUNet on nuScenes drivable space")
+    p = argparse.ArgumentParser(
+        description="Train DeeperUNet on nuScenes drivable space (GPU-optimized)"
+    )
     p.add_argument("--dataroot",   type=str,   default="../",
                    help="Path to nuScenes dataset root (parent of v1.0-mini/)")
     p.add_argument("--version",    type=str,   default="v1.0-mini")
-    p.add_argument("--epochs",     type=int,   default=25)
-    p.add_argument("--batch_size", type=int,   default=4)
-    p.add_argument("--lr",         type=float, default=1e-3)
-    p.add_argument("--checkpoint", type=str,   default="checkpoints/best_model.pth")
+    p.add_argument("--epochs",     type=int,   default=40,
+                   help="Total training epochs (30–50 recommended on GPU)")
+    p.add_argument("--batch_size", type=int,   default=16,
+                   help="Batch size (16 on GPU; 4 on CPU)")
+    p.add_argument("--lr",         type=float, default=1e-3,
+                   help="Initial Adam learning rate")
+    p.add_argument("--checkpoint", type=str,   default="checkpoints/best_model.pth",
+                   help="Path to save best model")
     p.add_argument("--resume",     type=str,   default="",
-                   help="Path to checkpoint to resume from")
+                   help="Checkpoint to resume training from")
     p.add_argument("--use_devkit", action="store_true",
-                   help="Use nuScenes map API for precise masks (requires devkit)")
-    p.add_argument("--workers",    type=int,   default=0,
-                   help="DataLoader num_workers (keep 0 on Windows)")
+                   help="Use nuScenes map API for precise masks (needs devkit)")
+    p.add_argument("--workers",    type=int,   default=2,
+                   help="DataLoader num_workers (0 on Windows, 2–4 on Kaggle)")
+    p.add_argument("--base_ch",    type=int,   default=32,
+                   help="U-Net base channel width (32 → ~3.5M params)")
+    p.add_argument("--dropout",    type=float, default=0.15,
+                   help="Dropout prob in bottleneck (0 to disable)")
+    p.add_argument("--clip_grad",  type=float, default=1.0,
+                   help="Gradient clipping max-norm (0 to disable)")
+    p.add_argument("--sample_dir", type=str,   default="outputs/epoch_samples/",
+                   help="Where to save epoch sample predictions")
     return p.parse_args()
 
 
@@ -57,37 +86,39 @@ def get_args():
 #  TRAINING EPOCH
 # ─────────────────────────────────────────────
 
-def train_one_epoch(model, loader, optimizer, criterion, device, epoch):
+def train_one_epoch(model, loader, optimizer, criterion, device, epoch, clip_grad):
     model.train()
     total_loss = 0.0
     total_miou = 0.0
-    n_batches   = len(loader)
+    n_batches  = len(loader)
 
     for i, (images, masks) in enumerate(loader, 1):
-        images = images.to(device)        # (B, 3, H, W)
-        masks  = masks.to(device)         # (B, 1, H, W)
+        images = images.to(device, non_blocking=True)   # non_blocking speeds GPU transfer
+        masks  = masks.to(device, non_blocking=True)
 
-        optimizer.zero_grad()
-        logits = model(images)            # (B, 1, H, W)
+        optimizer.zero_grad(set_to_none=True)           # slight speedup vs zero_grad()
+        logits = model(images)
         loss   = criterion(logits, masks)
         loss.backward()
+
+        # Gradient clipping prevents loss spikes when batch_size is large
+        if clip_grad > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=clip_grad)
+
         optimizer.step()
 
         total_loss += loss.item()
         total_miou += compute_miou(logits.detach(), masks)
 
-        # Progress indicator (print every 10 batches)
+        # Progress: print every ~20% of epoch
         if i % max(1, n_batches // 5) == 0 or i == n_batches:
             print(
-                f"    batch [{i:3d}/{n_batches}]  "
-                f"loss={loss.item():.4f}",
+                f"    batch [{i:3d}/{n_batches}]  loss={loss.item():.4f}",
                 end="\r",
                 flush=True,
             )
 
-    avg_loss = total_loss / n_batches
-    avg_miou = total_miou / n_batches
-    return avg_loss, avg_miou
+    return total_loss / n_batches, total_miou / n_batches
 
 
 # ─────────────────────────────────────────────
@@ -97,14 +128,14 @@ def train_one_epoch(model, loader, optimizer, criterion, device, epoch):
 @torch.no_grad()
 def validate(model, loader, criterion, device):
     model.eval()
-    total_loss  = 0.0
-    total_miou  = 0.0
-    total_acc   = 0.0
-    n_batches   = len(loader)
+    total_loss = 0.0
+    total_miou = 0.0
+    total_acc  = 0.0
+    n_batches  = len(loader)
 
     for images, masks in loader:
-        images = images.to(device)
-        masks  = masks.to(device)
+        images = images.to(device, non_blocking=True)
+        masks  = masks.to(device, non_blocking=True)
 
         logits = model(images)
         loss   = criterion(logits, masks)
@@ -126,19 +157,26 @@ def validate(model, loader, criterion, device):
 
 def main():
     args = get_args()
-    device = torch.device("cpu")      # CPU-only training
 
-    print("=" * 60)
-    print("  Drivable Space Segmentation – Training")
-    print("=" * 60)
-    print(f"  Device     : {device}")
-    print(f"  Dataroot   : {args.dataroot}")
-    print(f"  Epochs     : {args.epochs}")
-    print(f"  Batch size : {args.batch_size}")
-    print(f"  LR         : {args.lr}")
+    # ── Device ─────────────────────────────────────────────────
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    print("=" * 65)
+    print("  DrivableNet-RT v2.0 — GPU Training")
+    print("=" * 65)
+    print(f"  Device       : {device}")
+    if device.type == "cuda":
+        print(f"  GPU          : {torch.cuda.get_device_name(0)}")
+        print(f"  CUDA version : {torch.version.cuda}")
+    print(f"  Dataroot     : {args.dataroot}")
+    print(f"  Epochs       : {args.epochs}")
+    print(f"  Batch size   : {args.batch_size}")
+    print(f"  LR           : {args.lr}")
+    print(f"  Base channels: {args.base_ch}")
+    print(f"  Gradient clip: {args.clip_grad}")
     print()
 
-    # ── DataLoaders ─────────────────────────────────────────
+    # ── DataLoaders ─────────────────────────────────────────────
     print("Loading dataset …")
     nusc_obj = None
     if args.use_devkit:
@@ -147,7 +185,7 @@ def main():
             nusc_obj = NuScenes(version=args.version, dataroot=args.dataroot, verbose=False)
             print("  nuScenes devkit loaded ✓")
         except ImportError:
-            print("  [warning] nuscenes-devkit not installed – using heuristic masks")
+            print("  [warning] nuscenes-devkit not installed — using heuristic masks")
 
     train_loader, val_loader = get_dataloaders(
         dataroot=args.dataroot,
@@ -158,35 +196,50 @@ def main():
         nusc=nusc_obj,
     )
 
-    # ── Model ───────────────────────────────────────────────
-    model = SmallUNet(in_channels=3, base_ch=16).to(device)
+    # ── Model ────────────────────────────────────────────────────
+    model = DeeperUNet(
+        in_channels=3,
+        base_ch=args.base_ch,
+        dropout_p=args.dropout,
+    ).to(device)
+
     total_params = count_parameters(model)
-    print(f"\nModel: SmallUNet  |  Parameters: {total_params:,}")
+    print(f"\nModel: DeeperUNet(base_ch={args.base_ch})  |  Parameters: {total_params:,}")
 
-    # ── Loss Function ────────────────────────────────────────
-    # Give higher weight to the drivable class to handle class imbalance.
-    # Positive class (drivable) often covers only ~30–40% of pixels.
-    pos_weight = torch.tensor([2.0])   # weight for drivable class
-    criterion = CombinedLoss(bce_weight=0.5, dice_weight=0.5, pos_weight=pos_weight)
+    # ── Loss Function ─────────────────────────────────────────────
+    # pos_weight=2.0 compensates for class imbalance:
+    # drivable pixels are typically 30–50% of the image.
+    pos_weight = torch.tensor([2.0]).to(device)
+    criterion  = CombinedLoss(bce_weight=0.5, dice_weight=0.5, pos_weight=pos_weight)
 
-    # ── Optimizer & Scheduler ────────────────────────────────
+    # ── Optimizer & Scheduler ─────────────────────────────────────
     optimizer = Adam(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-5)
 
-    # ── Optional Resume ──────────────────────────────────────
+    # ReduceLROnPlateau reduces LR when val_mIoU stops improving.
+    # More adaptive than a fixed cosine schedule for small, noisy datasets.
+    scheduler = ReduceLROnPlateau(
+        optimizer,
+        mode="max",      # maximise val_mIoU
+        factor=0.5,      # halve LR on plateau
+        patience=5,      # wait 5 epochs before reducing
+        min_lr=1e-6,
+    )
+
+    # ── Optional Resume ──────────────────────────────────────────
     start_epoch = 0
     best_miou   = 0.0
 
     if args.resume and os.path.exists(args.resume):
         ckpt = torch.load(args.resume, map_location=device)
         model.load_state_dict(ckpt["model_state"])
-        optimizer.load_state_dict(ckpt["optimizer_state"])
+        if "optimizer_state" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer_state"])
         start_epoch = ckpt.get("epoch", 0)
         best_miou   = ckpt.get("best_miou", 0.0)
         print(f"\nResumed from epoch {start_epoch}  best_mIoU={best_miou:.4f}")
 
-    # ── Training Loop ────────────────────────────────────────
-    print("\n" + "─" * 60)
+    # ── Training Loop ─────────────────────────────────────────────
+    print("\n" + "─" * 65)
     history = {"train_loss": [], "val_loss": [], "train_miou": [], "val_miou": []}
 
     for epoch in range(start_epoch + 1, args.epochs + 1):
@@ -194,15 +247,15 @@ def main():
 
         # Train
         train_loss, train_miou = train_one_epoch(
-            model, train_loader, optimizer, criterion, device, epoch
+            model, train_loader, optimizer, criterion, device, epoch, args.clip_grad
         )
 
         # Validate
-        val_loss, val_miou, val_acc = validate(
-            model, val_loader, criterion, device
-        )
+        val_loss, val_miou, val_acc = validate(model, val_loader, criterion, device)
 
-        scheduler.step()
+        # Step scheduler on val_mIoU (ReduceLROnPlateau needs the metric)
+        scheduler.step(val_miou)
+        current_lr = optimizer.param_groups[0]["lr"]
 
         elapsed = time.time() - t0
 
@@ -212,67 +265,82 @@ def main():
         history["train_miou"].append(train_miou)
         history["val_miou"].append(val_miou)
 
-        # Print epoch summary
+        # ── Epoch summary ────────────────────────────────────────
+        gpu_mem = ""
+        if device.type == "cuda":
+            mem_mb = torch.cuda.max_memory_allocated(device) / 1e6
+            torch.cuda.reset_peak_memory_stats(device)
+            gpu_mem = f"  GPU_mem={mem_mb:.0f}MB"
+
         print(
-            f"\nEpoch [{epoch:3d}/{args.epochs}]  "
-            f"time={elapsed:.1f}s  |  "
-            f"train_loss={train_loss:.4f}  train_mIoU={train_miou:.4f}  |  "
-            f"val_loss={val_loss:.4f}  val_mIoU={val_miou:.4f}  "
-            f"val_acc={val_acc:.4f}"
+            f"\nEpoch [{epoch:3d}/{args.epochs}]  {elapsed:.1f}s  lr={current_lr:.2e}{gpu_mem}\n"
+            f"  train  loss={train_loss:.4f}  mIoU={train_miou:.4f}\n"
+            f"  val    loss={val_loss:.4f}  mIoU={val_miou:.4f}  acc={val_acc:.4f}"
         )
 
-        # ── Save best checkpoint ─────────────────────────────
+        # ── Save best checkpoint ─────────────────────────────────
         if val_miou > best_miou:
             best_miou = val_miou
             save_checkpoint(
                 {
-                    "epoch":          epoch,
-                    "model_state":    model.state_dict(),
+                    "epoch":           epoch,
+                    "model_state":     model.state_dict(),
                     "optimizer_state": optimizer.state_dict(),
-                    "best_miou":      best_miou,
-                    "args":           vars(args),
+                    "best_miou":       best_miou,
+                    "args":            vars(args),
                 },
                 path=args.checkpoint,
             )
-            print(f"  ★ New best mIoU = {best_miou:.4f}")
+            print(f"  ★ New best val mIoU = {best_miou:.4f}")
 
-    # ── Done ─────────────────────────────────────────────────
-    print("\n" + "=" * 60)
+        # ── Save sample predictions ──────────────────────────────
+        if epoch % SAVE_EVERY == 0 or epoch == args.epochs:
+            save_sample_predictions(
+                model, val_loader, device,
+                save_dir=args.sample_dir,
+                epoch=epoch,
+            )
+
+    # ── Done ──────────────────────────────────────────────────────
+    print("\n" + "=" * 65)
     print(f"  Training complete!  Best val mIoU = {best_miou:.4f}")
     print(f"  Checkpoint → {args.checkpoint}")
-    print("=" * 60)
+    print("=" * 65)
 
-    # Plot training curves (optional)
-    _plot_history(history, save_path="checkpoints/training_curves.png")
+    # Save curves next to the checkpoint (always writable, works on Kaggle too)
+    curves_path = os.path.join(os.path.dirname(os.path.abspath(args.checkpoint)), "training_curves.png")
+    _plot_history(history, save_path=curves_path)
 
+
+# ─────────────────────────────────────────────
+#  PLOT TRAINING CURVES
+# ─────────────────────────────────────────────
 
 def _plot_history(history: dict, save_path: str):
-    """Save loss and mIoU curves."""
+    """Save loss and mIoU training curves to disk."""
     try:
         import matplotlib.pyplot as plt
-        fig, axes = plt.subplots(1, 2, figsize=(12, 4))
 
+        fig, axes = plt.subplots(1, 2, figsize=(13, 4))
         epochs = range(1, len(history["train_loss"]) + 1)
 
-        axes[0].plot(epochs, history["train_loss"], label="Train Loss", color="#e74c3c")
-        axes[0].plot(epochs, history["val_loss"],   label="Val Loss",   color="#3498db")
-        axes[0].set_title("Loss Curve")
-        axes[0].set_xlabel("Epoch")
-        axes[0].set_ylabel("Loss")
-        axes[0].legend()
-        axes[0].grid(True, alpha=0.3)
+        # Loss curve
+        axes[0].plot(epochs, history["train_loss"], label="Train Loss",  color="#e74c3c", lw=2)
+        axes[0].plot(epochs, history["val_loss"],   label="Val Loss",    color="#3498db", lw=2)
+        axes[0].set_title("Loss Curve",  fontweight="bold")
+        axes[0].set_xlabel("Epoch");  axes[0].set_ylabel("Loss")
+        axes[0].legend();             axes[0].grid(True, alpha=0.3)
 
-        axes[1].plot(epochs, history["train_miou"], label="Train mIoU", color="#2ecc71")
-        axes[1].plot(epochs, history["val_miou"],   label="Val mIoU",   color="#f39c12")
-        axes[1].set_title("mIoU Curve")
-        axes[1].set_xlabel("Epoch")
-        axes[1].set_ylabel("mIoU")
-        axes[1].legend()
-        axes[1].grid(True, alpha=0.3)
+        # mIoU curve
+        axes[1].plot(epochs, history["train_miou"], label="Train mIoU", color="#2ecc71", lw=2)
+        axes[1].plot(epochs, history["val_miou"],   label="Val mIoU",   color="#f39c12", lw=2)
+        axes[1].set_title("mIoU Curve", fontweight="bold")
+        axes[1].set_xlabel("Epoch");  axes[1].set_ylabel("mIoU")
+        axes[1].legend();             axes[1].grid(True, alpha=0.3)
 
         plt.tight_layout()
         os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
-        plt.savefig(save_path, dpi=100, bbox_inches="tight")
+        plt.savefig(save_path, dpi=120, bbox_inches="tight")
         plt.close()
         print(f"\n  Training curves saved → {save_path}")
     except Exception as e:

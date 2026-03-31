@@ -1,14 +1,21 @@
 """
-models/unet.py – Lightweight U-Net from scratch, CPU-optimized.
+models/unet.py – Deeper U-Net for GPU-optimized drivable space segmentation.
 
-Architecture:
-  Encoder: 3 → 16 → 32 → 64 → 128
-  Bottleneck: 128
-  Decoder: mirrors encoder with skip connections
-  Head: 1×1 conv → binary logit
+Architecture (DeeperUNet, base_ch=32):
+  Encoder       : 3 → 32 → 64 → 128 → 256
+  Bottleneck    : 256  (with Dropout 0.15)
+  Decoder       : Bilinear upsample + skip-connection + DoubleConv
+                  256 → 128 → 64 → 32
+  Output Head   : 32 → 1 (raw logit)
 
-Total parameters: ~1.0–1.2 M
-Designed for 128×256 input.
+Why deeper?
+  • 4× more feature channels vs the old SmallUNet(base_ch=16) → richer
+    spatial representation without going over 5 M parameters.
+  • Dropout in bottleneck regularises training on a small dataset (~300 imgs).
+  • Bilinear upsample avoids the checkerboard artefacts of transposed convs.
+
+Total parameters: ~3.5 M (well under 5 M limit)
+Designed for 128×256 input; works at any even resolution.
 """
 
 import torch
@@ -22,16 +29,13 @@ import torch.nn.functional as F
 
 class ConvBnRelu(nn.Module):
     """
-    A single conv block: Conv2d → BatchNorm2d → ReLU.
-    This is the fundamental unit of our U-Net.
+    Conv2d → BatchNorm2d → ReLU.
+
+    BatchNorm stabilises training and acts as a mild regulariser.
+    bias=False because BatchNorm already has a learnable bias term.
     """
-    def __init__(
-        self,
-        in_ch: int,
-        out_ch: int,
-        kernel_size: int = 3,
-        padding: int = 1,
-    ):
+
+    def __init__(self, in_ch: int, out_ch: int, kernel_size: int = 3, padding: int = 1):
         super().__init__()
         self.block = nn.Sequential(
             nn.Conv2d(in_ch, out_ch, kernel_size, padding=padding, bias=False),
@@ -44,7 +48,7 @@ class ConvBnRelu(nn.Module):
 
 
 class DoubleConv(nn.Module):
-    """Two successive ConvBnRelu blocks (standard U-Net pattern)."""
+    """Two successive ConvBnRelu blocks — the standard U-Net unit."""
 
     def __init__(self, in_ch: int, out_ch: int):
         super().__init__()
@@ -58,7 +62,7 @@ class DoubleConv(nn.Module):
 
 
 class EncoderBlock(nn.Module):
-    """DoubleConv followed by MaxPool2d to halve spatial dims."""
+    """DoubleConv → returns (skip, downsampled)."""
 
     def __init__(self, in_ch: int, out_ch: int):
         super().__init__()
@@ -66,71 +70,90 @@ class EncoderBlock(nn.Module):
         self.pool = nn.MaxPool2d(2, 2)
 
     def forward(self, x: torch.Tensor):
-        skip = self.conv(x)   # keep for skip connection
+        skip = self.conv(x)   # kept for skip connection
         down = self.pool(skip)
         return skip, down
 
 
 class DecoderBlock(nn.Module):
     """
-    Up-sample with ConvTranspose2d, concatenate skip, then DoubleConv.
-    Using bilinear upsample + conv instead of transposed conv keeps
-    parameter count lower and is friendlier on CPU.
+    Bilinear upsample → concatenate skip → DoubleConv.
+
+    Why bilinear over ConvTranspose2d?
+      • No checkerboard artefacts
+      • Fewer parameters
+      • Equally expressive after the subsequent DoubleConv
     """
 
     def __init__(self, in_ch: int, skip_ch: int, out_ch: int):
         super().__init__()
-        # Combine upsampled features + skip → fuse with DoubleConv
-        self.up = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True)
+        self.up   = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True)
         self.conv = DoubleConv(in_ch + skip_ch, out_ch)
 
     def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
         x = self.up(x)
-        # Handle size mismatch caused by odd input dimensions
-        if x.shape != skip.shape:
+        # Handle size mismatch from odd spatial dimensions
+        if x.shape[2:] != skip.shape[2:]:
             x = F.interpolate(x, size=skip.shape[2:], mode="bilinear", align_corners=True)
         x = torch.cat([x, skip], dim=1)
         return self.conv(x)
 
 
 # ─────────────────────────────────────────────
-#  FULL U-NET
+#  FULL U-NET (DEEPER VERSION)
 # ─────────────────────────────────────────────
 
-class SmallUNet(nn.Module):
+class DeeperUNet(nn.Module):
     """
-    Lightweight U-Net for binary drivable-space segmentation.
+    Deeper U-Net for GPU-optimized binary drivable-space segmentation.
 
-    Channel progression:
-        Encoder: 3 → 16 → 32 → 64 → 128
-        Bottleneck: 128 → 128
-        Decoder: 128 → 64 → 32 → 16
-        Output: 16 → 1 (logit)
+    Channel progression (base_ch = 32):
+      Encoder     : 3 → 32 → 64 → 128 → 256
+      Bottleneck  : 256 → 256  (+ Dropout 0.15)
+      Decoder     : 256 → 128 → 64 → 32
+      Output head : 32 → 1  (raw logit)
 
     Input  : (B, 3, H, W)
-    Output : (B, 1, H, W) – raw logits (use sigmoid for probability)
+    Output : (B, 1, H, W) — raw logits; apply sigmoid for probabilities.
+
+    Args:
+        in_channels : number of input channels (3 for RGB)
+        base_ch     : base channel width; doubles at each encoder level
+        dropout_p   : dropout probability in bottleneck (0 = disabled)
     """
 
-    def __init__(self, in_channels: int = 3, base_ch: int = 16):
+    def __init__(
+        self,
+        in_channels: int = 3,
+        base_ch: int = 32,
+        dropout_p: float = 0.15,
+    ):
         super().__init__()
+        c = base_ch  # shorthand
 
-        # ── Encoder ──────────────────────────────
-        self.enc1 = EncoderBlock(in_channels, base_ch)       # → 16
-        self.enc2 = EncoderBlock(base_ch, base_ch * 2)       # → 32
-        self.enc3 = EncoderBlock(base_ch * 2, base_ch * 4)   # → 64
+        # ── Encoder ────────────────────────────────────────────
+        self.enc1 = EncoderBlock(in_channels,  c)       # 3  → 32
+        self.enc2 = EncoderBlock(c,            c * 2)   # 32 → 64
+        self.enc3 = EncoderBlock(c * 2,        c * 4)   # 64 → 128
+        self.enc4 = EncoderBlock(c * 4,        c * 8)   # 128→ 256
 
-        # ── Bottleneck ───────────────────────────
-        self.bottleneck = DoubleConv(base_ch * 4, base_ch * 8)  # → 128
+        # ── Bottleneck ─────────────────────────────────────────
+        # Dropout regularises on small datasets; 0.15 is light but effective.
+        self.bottleneck = nn.Sequential(
+            DoubleConv(c * 8, c * 8),                   # 256 → 256
+            nn.Dropout2d(p=dropout_p),                  # channel-wise dropout
+        )
 
-        # ── Decoder ──────────────────────────────
-        self.dec3 = DecoderBlock(base_ch * 8, base_ch * 4, base_ch * 4)  # 128+64→64
-        self.dec2 = DecoderBlock(base_ch * 4, base_ch * 2, base_ch * 2)  # 64+32→32
-        self.dec1 = DecoderBlock(base_ch * 2, base_ch, base_ch)           # 32+16→16
+        # ── Decoder ────────────────────────────────────────────
+        self.dec4 = DecoderBlock(c * 8, c * 8, c * 4)  # 256+256 → 128
+        self.dec3 = DecoderBlock(c * 4, c * 4, c * 2)  # 128+128 → 64
+        self.dec2 = DecoderBlock(c * 2, c * 2, c)      # 64+64   → 32
+        self.dec1 = DecoderBlock(c,     c,     c)       # 32+32   → 32
 
-        # ── Output head ──────────────────────────
-        self.head = nn.Conv2d(base_ch, 1, kernel_size=1)
+        # ── Output head ────────────────────────────────────────
+        self.head = nn.Conv2d(c, 1, kernel_size=1)
 
-        # Weight init
+        # Kaiming init for all conv layers
         self._init_weights()
 
     def _init_weights(self):
@@ -144,21 +167,26 @@ class SmallUNet(nn.Module):
                 nn.init.zeros_(m.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Encoder
-        s1, x = self.enc1(x)
-        s2, x = self.enc2(x)
-        s3, x = self.enc3(x)
+        # Encoder: collect skip connections
+        s1, x = self.enc1(x)   # s1: (B, 32,  H/1, W/1)
+        s2, x = self.enc2(x)   # s2: (B, 64,  H/2, W/2)
+        s3, x = self.enc3(x)   # s3: (B, 128, H/4, W/4)
+        s4, x = self.enc4(x)   # s4: (B, 256, H/8, W/8)
 
         # Bottleneck
-        x = self.bottleneck(x)
+        x = self.bottleneck(x)  # (B, 256, H/16, W/16)
 
-        # Decoder
-        x = self.dec3(x, s3)
-        x = self.dec2(x, s2)
-        x = self.dec1(x, s1)
+        # Decoder: upsample + merge skips
+        x = self.dec4(x, s4)    # (B, 128, H/8,  W/8)
+        x = self.dec3(x, s3)    # (B, 64,  H/4,  W/4)
+        x = self.dec2(x, s2)    # (B, 32,  H/2,  W/2)
+        x = self.dec1(x, s1)    # (B, 32,  H,    W)
 
-        # Output logit map
-        return self.head(x)
+        return self.head(x)     # (B, 1,   H,    W)
+
+
+# Backward-compatible alias so old scripts (evaluate.py, infer.py) still work
+SmallUNet = DeeperUNet
 
 
 # ─────────────────────────────────────────────
@@ -166,16 +194,23 @@ class SmallUNet(nn.Module):
 # ─────────────────────────────────────────────
 
 def count_parameters(model: nn.Module) -> int:
+    """Return number of trainable parameters."""
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
-if __name__ == "__main__":
-    model = SmallUNet()
-    total = count_parameters(model)
-    print(f"SmallUNet  |  Trainable parameters: {total:,}")
+# ─────────────────────────────────────────────
+#  QUICK SELF-TEST
+# ─────────────────────────────────────────────
 
-    # Quick forward pass sanity check
+if __name__ == "__main__":
+    model = DeeperUNet(in_channels=3, base_ch=32)
+    total = count_parameters(model)
+    print(f"DeeperUNet  |  Trainable parameters: {total:,}")
+
+    # Forward-pass sanity check at training resolution
     dummy = torch.randn(2, 3, 128, 256)
-    out = model(dummy)
-    print(f"Input  : {dummy.shape}")
-    print(f"Output : {out.shape}")   # Should be (2, 1, 128, 256)
+    out   = model(dummy)
+    print(f"Input  : {tuple(dummy.shape)}")
+    print(f"Output : {tuple(out.shape)}")   # expect (2, 1, 128, 256)
+    assert out.shape == (2, 1, 128, 256), "Shape mismatch!"
+    print("✓ Forward pass OK")

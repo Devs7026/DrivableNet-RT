@@ -269,6 +269,15 @@ python infer.py --dataset_mode --dataroot "../"
 
 > Results depend on hardware and random seed. Heuristic masks (no devkit) limit the absolute ceiling.
 
+
+<img width="989" height="321" alt="image" src="https://github.com/user-attachments/assets/ab23453c-dd36-4c56-8637-45d1f6c982d9" />
+
+<img width="695" height="488" alt="image" src="https://github.com/user-attachments/assets/c0bf5a9e-bf75-426e-b278-88622953998e" />
+
+
+
+
+
 ---
 
 ## 🛡️ Edge Case Handling
